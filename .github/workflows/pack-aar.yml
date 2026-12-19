@@ -59,6 +59,8 @@ jobs:
           cdn_upload = "https://featurestic-b2-cdn.featurestic-cdn.workers.dev/internal/fs-upload"
 
           def tg_edit(text):
+              if not chat_id or chat_id == "0":
+                  return
               req = urllib.request.Request(
                   f"https://api.telegram.org/bot{bot_token}/editMessageText",
                   data=json.dumps({
@@ -94,9 +96,12 @@ jobs:
                       zout.writestr(item, bytes(cls_bytes) if item.filename == target_cls else zin.read(item.filename))
 
           try:
-              gf = json.loads(urllib.request.urlopen(f"https://api.telegram.org/bot{bot_token}/getFile?file_id={urllib.parse.quote(file_id)}", timeout=20).read())
-              fpath = gf["result"]["file_path"]
-              raw_bytes = urllib.request.urlopen(f"https://api.telegram.org/file/bot{bot_token}/{fpath}", timeout=60).read()
+              if file_id.startswith("https://"):
+                  raw_bytes = urllib.request.urlopen(file_id, timeout=60).read()
+              else:
+                  gf = json.loads(urllib.request.urlopen(f"https://api.telegram.org/bot{bot_token}/getFile?file_id={urllib.parse.quote(file_id)}", timeout=20).read())
+                  fpath = gf["result"]["file_path"]
+                  raw_bytes = urllib.request.urlopen(f"https://api.telegram.org/file/bot{bot_token}/{fpath}", timeout=60).read()
               if raw_bytes[:2] != b"PK":
                   raise ValueError("Invalid AAR/ZIP file")
 
