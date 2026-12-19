@@ -1,0 +1,113 @@
+name: Pack and Upload SO to R2
+
+on:
+  workflow_dispatch:
+    inputs:
+      staging_key:
+        required: true
+        type: string
+      r2_keys:
+        required: true
+        type: string
+      chat_id:
+        required: true
+        type: string
+      status_msg_id:
+        required: true
+        type: string
+      filename:
+        required: true
+        type: string
+      notify_url:
+        required: true
+        type: string
+
+jobs:
+  pack-so:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version: '1.22'
+      - name: Build android-packer
+        run: |
+          cd tools/android-packer
+          go build -o /tmp/android-packer ./cmd/android-packer
+      - name: Download, Pack & Upload SO
+        env:
+          FS_UPLOAD_SECRET: ${{ secrets.FS_UPLOAD_SECRET }}
+          PACKER_MASTER_KEY: ${{ secrets.PACKER_MASTER_KEY }}
+          STAGING_KEY: ${{ github.event.inputs.staging_key }}
+          R2_KEYS: ${{ github.event.inputs.r2_keys }}
+          CHAT_ID: ${{ github.event.inputs.chat_id }}
+          STATUS_MSG_ID: ${{ github.event.inputs.status_msg_id }}
+          FILENAME: ${{ github.event.inputs.filename }}
+          NOTIFY_URL: ${{ github.event.inputs.notify_url }}
+        run: |
+          python3 - << 'PY'
+          import hashlib, hmac, json, os, subprocess, tempfile, time, urllib.parse, urllib.request
+
+          fs_secret = os.environ["FS_UPLOAD_SECRET"]
+          staging_key = os.environ["STAGING_KEY"]
+          r2_keys = [k.strip() for k in os.environ["R2_KEYS"].split(",") if k.strip()]
+          chat_id = os.environ["CHAT_ID"]
+          msg_id = os.environ["STATUS_MSG_ID"]
+          fname = os.environ["FILENAME"]
+          notify_url = os.environ["NOTIFY_URL"]
+          cdn_base = "https://featurestic-b2-cdn.featurestic-cdn.workers.dev"
+
+          def notify(text):
+              exp = str(int(time.time() * 1000) + 120000)
+              sig = hmac.new(fs_secret.encode(), f"{chat_id}:{msg_id}:{exp}".encode(), hashlib.sha256).hexdigest()
+              req = urllib.request.Request(
+                  notify_url,
+                  data=json.dumps({"chat_id": chat_id, "message_id": int(msg_id), "exp": exp, "sig": sig, "text": text}).encode("utf-8"),
+                  headers={"Content-Type": "application/json", "User-Agent": "FeaturesticPanel/1.0"},
+              )
+              urllib.request.urlopen(req, timeout=20).read()
+
+          try:
+              exp = int(time.time() * 1000) + 120000
+              sig = hmac.new(fs_secret.encode(), f"{staging_key}:{exp}".encode(), hashlib.sha256).hexdigest()
+              dl_url = f"{cdn_base}/fs?p={urllib.parse.quote(staging_key, safe='')}&exp={exp}&sig={sig}"
+              raw_bytes = urllib.request.urlopen(urllib.request.Request(dl_url, headers={"User-Agent": "FeaturesticPanel/1.0"}), timeout=60).read()
+              if raw_bytes[:4] != b"\x7fELF":
+                  raise ValueError("Invalid ELF .so payload")
+
+              with tempfile.TemporaryDirectory() as w:
+                  safe_name = os.path.basename(fname) or "module.so"
+                  if not safe_name.endswith(".so"):
+                      safe_name += ".so"
+                  in_so = os.path.join(w, safe_name)
+                  packed_out = os.path.join(w, "packed_out")
+                  open(in_so, "wb").write(raw_bytes)
+                  subprocess.run(["/tmp/android-packer", "pack", "--out", packed_out, "--algo", "AES-256-GCM", in_so], check=True)
+                  base = safe_name[:-3]
+                  packed_bytes = open(os.path.join(packed_out, "packages", f"{base}.packed.so"), "rb").read()
+                  sha16 = hashlib.sha512(packed_bytes).hexdigest()[:16]
+
+                  for key in r2_keys:
+                      req = urllib.request.Request(
+                          f"{cdn_base}/internal/fs-upload?p={urllib.parse.quote(key, safe='')}",
+                          data=packed_bytes,
+                          method="PUT",
+                          headers={"x-fs-secret": fs_secret, "Content-Type": "application/octet-stream", "User-Agent": "FeaturesticPanel/1.0"},
+                      )
+                      res = json.loads(urllib.request.urlopen(req, timeout=60).read())
+                      if not res.get("ok"):
+                          raise RuntimeError(f"R2 upload failed: {res}")
+
+                  keys_html = "\n".join(f"• <code>r2://{k}</code>" for k in r2_keys)
+                  notify(
+                      f"<b>.so Packed &amp; Uploaded to CDN</b>\n\n"
+                      f"File: <code>{fname}</code>\n"
+                      f"Raw: <code>{len(raw_bytes):,} bytes</code>\n"
+                      f"Encrypted: <code>{len(packed_bytes):,} bytes</code> (AES-256-GCM)\n"
+                      f"SHA-512: <code>{sha16}...</code>\n"
+                      f"Slots updated:\n{keys_html}"
+                  )
+          except Exception as e:
+              notify(f"Failed packing/uploading .so:\n<code>{str(e)[:300]}</code>")
+              raise
+          PY

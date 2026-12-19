@@ -1,0 +1,174 @@
+name: Pack and Upload AAR to R2
+
+on:
+  workflow_dispatch:
+    inputs:
+      file_id:
+        required: true
+        type: string
+      sdk:
+        required: true
+        type: string
+      chat_id:
+        required: true
+        type: string
+      status_msg_id:
+        required: true
+        type: string
+      filename:
+        required: true
+        type: string
+
+jobs:
+  pack-aar:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-java@v4
+        with:
+          java-version: '17'
+          distribution: 'temurin'
+      - uses: actions/setup-go@v5
+        with:
+          go-version: '1.22'
+      - name: Build android-packer
+        run: |
+          cd tools/android-packer
+          go build -o /tmp/android-packer ./cmd/android-packer
+      - name: Download, Convert, Pack & Upload AAR
+        env:
+          AAR_BOT_TOKEN: ${{ secrets.AAR_BOT_TOKEN }}
+          FS_UPLOAD_SECRET: ${{ secrets.FS_UPLOAD_SECRET }}
+          PACKER_MASTER_KEY: ${{ secrets.PACKER_MASTER_KEY }}
+          INPUT_FILE_ID: ${{ github.event.inputs.file_id }}
+          INPUT_SDK: ${{ github.event.inputs.sdk }}
+          INPUT_CHAT_ID: ${{ github.event.inputs.chat_id }}
+          INPUT_STATUS_MSG_ID: ${{ github.event.inputs.status_msg_id }}
+          INPUT_FILENAME: ${{ github.event.inputs.filename }}
+        run: |
+          python3 - << 'PY'
+          import hashlib, json, os, re, shutil, struct, subprocess, tempfile, urllib.parse, urllib.request, zipfile
+
+          bot_token = os.environ["AAR_BOT_TOKEN"]
+          fs_secret = os.environ["FS_UPLOAD_SECRET"]
+          sdk = os.environ["INPUT_SDK"].strip().lower()
+          chat_id = os.environ["INPUT_CHAT_ID"]
+          msg_id = os.environ["INPUT_STATUS_MSG_ID"]
+          fname = os.environ["INPUT_FILENAME"]
+          file_id = os.environ["INPUT_FILE_ID"]
+          cdn_upload = "https://featurestic-b2-cdn.featurestic-cdn.workers.dev/internal/fs-upload"
+
+          def tg_edit(text):
+              req = urllib.request.Request(
+                  f"https://api.telegram.org/bot{bot_token}/editMessageText",
+                  data=json.dumps({
+                      "chat_id": chat_id,
+                      "message_id": int(msg_id),
+                      "text": text,
+                      "parse_mode": "HTML"
+                  }).encode("utf-8"),
+                  headers={"Content-Type": "application/json"},
+              )
+              urllib.request.urlopen(req, timeout=20).read()
+
+          def patch_box_rnative(jar_in, jar_out):
+              target_cls = "com/featurestic/box/core/RNative.class"
+              with zipfile.ZipFile(jar_in, "r") as zin:
+                  if target_cls not in zin.namelist():
+                      shutil.copy2(jar_in, jar_out)
+                      return
+                  cls_bytes = bytearray(zin.read(target_cls))
+              out = subprocess.check_output(["javap", "-c", "-p", "-cp", jar_in, "com.featurestic.box.core.RNative"]).decode("utf-8", errors="ignore")
+              m = re.search(r"\d+:\s+ldc_w\s+#(\d+)\s+// String FeaturesticCore\s+\d+:\s+invokestatic\s+#(\d+)\s+// Method java/lang/System\.loadLibrary", out)
+              if not m:
+                  shutil.copy2(jar_in, jar_out)
+                  return
+              needle = bytes([0x13]) + struct.pack(">H", int(m.group(1))) + bytes([0xB8]) + struct.pack(">H", int(m.group(2))) + bytes([0xB1])
+              pos = cls_bytes.find(needle)
+              if pos == -1:
+                  shutil.copy2(jar_in, jar_out)
+                  return
+              cls_bytes[pos + 3:pos + 6] = bytes([0x57, 0x00, 0x00])
+              with zipfile.ZipFile(jar_in, "r") as zin, zipfile.ZipFile(jar_out, "w", compression=zipfile.ZIP_DEFLATED) as zout:
+                  for item in zin.infolist():
+                      zout.writestr(item, bytes(cls_bytes) if item.filename == target_cls else zin.read(item.filename))
+
+          try:
+              gf = json.loads(urllib.request.urlopen(f"https://api.telegram.org/bot{bot_token}/getFile?file_id={urllib.parse.quote(file_id)}", timeout=20).read())
+              fpath = gf["result"]["file_path"]
+              raw_bytes = urllib.request.urlopen(f"https://api.telegram.org/file/bot{bot_token}/{fpath}", timeout=60).read()
+              if raw_bytes[:2] != b"PK":
+                  raise ValueError("Invalid AAR/ZIP file")
+
+              with tempfile.TemporaryDirectory() as w:
+                  in_aar = os.path.join(w, "in.aar")
+                  unpacked = os.path.join(w, "unpacked")
+                  dex_out = os.path.join(w, "dex_out")
+                  rt_dir = os.path.join(w, "rt_dir")
+                  packed_out = os.path.join(w, "packed_out")
+                  os.makedirs(unpacked); os.makedirs(dex_out); os.makedirs(rt_dir)
+                  open(in_aar, "wb").write(raw_bytes)
+                  with zipfile.ZipFile(in_aar, "r") as z:
+                      z.extractall(unpacked)
+
+                  dex_files = [f for f in os.listdir(unpacked) if f.startswith("classes") and f.endswith(".dex")]
+                  jar = os.path.join(unpacked, "classes.jar")
+                  if dex_files:
+                      for f in dex_files:
+                          shutil.copy2(os.path.join(unpacked, f), os.path.join(rt_dir, f))
+                  elif os.path.exists(jar):
+                      if sdk == "box":
+                          pjar = os.path.join(w, "patched.jar")
+                          patch_box_rnative(jar, pjar)
+                          jar = pjar
+                      d8 = sorted(subprocess.check_output(["find", os.environ["ANDROID_HOME"] + "/build-tools", "-name", "d8"]).decode().splitlines())[-1]
+                      ajar = sorted(subprocess.check_output(["find", os.environ["ANDROID_HOME"] + "/platforms", "-name", "android.jar"]).decode().splitlines())[-1]
+                      subprocess.run([d8, "--release", "--min-api", "26", "--lib", ajar, "--output", dex_out, jar], check=True)
+                      for f in sorted(os.listdir(dex_out)):
+                          if f.endswith(".dex"):
+                              shutil.copy2(os.path.join(dex_out, f), os.path.join(rt_dir, f))
+                  else:
+                      raise ValueError("Missing classes.jar / classes.dex")
+
+                  if os.path.exists(os.path.join(unpacked, "AndroidManifest.xml")):
+                      shutil.copy2(os.path.join(unpacked, "AndroidManifest.xml"), os.path.join(rt_dir, "AndroidManifest.xml"))
+                  if os.path.isdir(os.path.join(unpacked, "jni")):
+                      shutil.copytree(os.path.join(unpacked, "jni"), os.path.join(rt_dir, "jni"), dirs_exist_ok=True)
+
+                  rt_aar = os.path.join(w, f"{sdk}-runtime.aar")
+                  with zipfile.ZipFile(rt_aar, "w", compression=zipfile.ZIP_DEFLATED) as z:
+                      for r, _, files in os.walk(rt_dir):
+                          for fn in sorted(files):
+                              full = os.path.join(r, fn)
+                              z.write(full, os.path.relpath(full, rt_dir))
+
+                  subprocess.run(["/tmp/android-packer", "pack", "--out", packed_out, "--algo", "AES-256-GCM", "--pack-aar-jni", rt_aar], check=True)
+                  packed_bytes = open(os.path.join(packed_out, "packages", f"{sdk}-runtime.packed.aar"), "rb").read()
+                  sha16 = hashlib.sha512(packed_bytes).hexdigest()[:16]
+
+                  targets = ["so/runtime/mundo.aar"] if sdk == "mundo" else ["so/runtime/box.aar", "so/futuristic-boxloader/runtime.aar"]
+                  for key in targets:
+                      req = urllib.request.Request(
+                          f"{cdn_upload}?p={urllib.parse.quote(key, safe='')}",
+                          data=packed_bytes,
+                          method="PUT",
+                          headers={"x-fs-secret": fs_secret, "Content-Type": "application/octet-stream", "User-Agent": "FeaturesticPanel/1.0"},
+                      )
+                      res = json.loads(urllib.request.urlopen(req, timeout=60).read())
+                      if not res.get("ok"):
+                          raise RuntimeError(f"R2 upload failed: {res}")
+
+                  label = "Mundo" if sdk == "mundo" else "Box"
+                  keys_html = "\n".join(f"• <code>r2://{k}</code>" for k in targets)
+                  tg_edit(
+                      f"<b>{label} AAR Packed &amp; Uploaded to CDN</b>\n\n"
+                      f"File: <code>{fname}</code>\n"
+                      f"Raw: <code>{len(raw_bytes):,} bytes</code>\n"
+                      f"Encrypted: <code>{len(packed_bytes):,} bytes</code> (AES-256-GCM)\n"
+                      f"SHA-512: <code>{sha16}...</code>\n"
+                      f"CDN (old replaced):\n{keys_html}"
+                  )
+          except Exception as e:
+              tg_edit(f"Failed packing/uploading AAR:\n<code>{str(e)[:300]}</code>")
+              raise
+          PY
